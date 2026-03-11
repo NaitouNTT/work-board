@@ -1,0 +1,500 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>作業配置表</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Hiragino Sans','Yu Gothic',sans-serif;background:linear-gradient(135deg,#f8f9fb,#eef1f5);min-height:100vh}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useRef, useCallback, useEffect } = React;
+
+const SUPABASE_URL = 'https://pqodnlvvdkgsiqqlfhol.supabase.co';
+const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InBxb2RubHZ2ZGtnc2lxcWxmaG9sIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzMxOTQ3ODMsImV4cCI6MjA4ODc3MDc4M30.miApYV_J-g7hRB-Kb2IEPnJ_X6Mkp3-eK0gKl1D9ZYM';
+const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+const STAFF_COLORS = ["#E8594F","#4A90D9","#50B86C","#E8A84F","#9B6DD7","#D94A8A","#4AD9C1","#D9C84A","#7B8FA1","#E86B4F","#5C6BC0","#26A69A"];
+const DEFAULT_AREAS = [
+  {id:"a1",name:"荷上げ",icon:"📦",type:"work"},{id:"a2",name:"Stow",icon:"🏷️",type:"work"},
+  {id:"a3",name:"Pick",icon:"🛒",type:"work"},{id:"a4",name:"積載",icon:"🚛",type:"work"},
+  {id:"a5",name:"5S",icon:"🧹",type:"work"},{id:"a_absent",name:"欠勤",icon:"🚫",type:"absent"},
+  {id:"a_leave",name:"退勤",icon:"🏠",type:"leave"}
+];
+const DEFAULT_AGENCIES = [{id:"ag1",name:"トップスポット",prefix:"T"},{id:"ag2",name:"ワールドワークス",prefix:"W"}];
+
+const fmt = d => `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+const fmtFull = d => `${d.getFullYear()}/${String(d.getMonth()+1).padStart(2,'0')}/${String(d.getDate()).padStart(2,'0')} ${fmt(d)}`;
+const msToH = ms => ms/3600000;
+const fmtDur = ms => { const h=Math.floor(ms/3600000),m=Math.floor((ms%3600000)/60000); return h>0?`${h}h ${m}m`:`${m}m`; };
+
+function App() {
+  const [staff,setStaff]=useState([]);
+  const [areas,setAreas]=useState(DEFAULT_AREAS);
+  const [areaAssignments,setAreaAssignments]=useState({});
+  const [agencies,setAgencies]=useState(DEFAULT_AGENCIES);
+  const [moveLogs,setMoveLogs]=useState([]);
+  const [activeTimers,setActiveTimers]=useState({});
+  const [completedTime,setCompletedTime]=useState({});
+  const [trackingStarted,setTrackingStarted]=useState(false);
+  const [draggedStaff,setDraggedStaff]=useState(null);
+  const [dragSource,setDragSource]=useState(null);
+  const [activeTab,setActiveTab]=useState("area");
+  const [editMode,setEditMode]=useState(false);
+  const [now,setNow]=useState(new Date());
+  const [showManualInput,setShowManualInput]=useState(false);
+  const [manualNames,setManualNames]=useState("");
+  const [showAgencyManager,setShowAgencyManager]=useState(false);
+  const [newAgencyName,setNewAgencyName]=useState("");
+  const [newAgencyPrefix,setNewAgencyPrefix]=useState("");
+  const [uploadStatus,setUploadStatus]=useState(null);
+  const [uploadMessage,setUploadMessage]=useState("");
+  const [excelSheets,setExcelSheets]=useState(null);
+  const [excelWorkbook,setExcelWorkbook]=useState(null);
+  const [editingItem,setEditingItem]=useState(null);
+  const [editValue,setEditValue]=useState("");
+  const [syncing,setSyncing]=useState(false);
+  const fileInputRef=useRef(null);
+  const editRef=useRef(null);
+  const saveTimeout=useRef(null);
+
+  // Clock
+  useEffect(()=>{const t=setInterval(()=>setNow(new Date()),1000);return()=>clearInterval(t)},[]);
+
+  // Load from Supabase
+  useEffect(()=>{
+    (async()=>{
+      const {data}=await supabase.from('board_state').select('*').eq('id','main').single();
+      if(data){
+        if(data.staff) setStaff(data.staff);
+        if(data.areas) setAreas(data.areas);
+        if(data.area_assignments) setAreaAssignments(data.area_assignments);
+        if(data.agencies) setAgencies(data.agencies);
+        if(data.move_logs) setMoveLogs(data.move_logs.map(l=>({...l,timestamp:new Date(l.timestamp)})));
+        if(data.active_timers){
+          const t={};
+          Object.entries(data.active_timers).forEach(([k,v])=>{t[k]={...v,startTime:new Date(v.startTime)}});
+          setActiveTimers(t);
+        }
+        if(data.completed_time) setCompletedTime(data.completed_time);
+        if(data.tracking_started) setTrackingStarted(data.tracking_started);
+      }
+    })();
+  },[]);
+
+  // Realtime subscription
+  useEffect(()=>{
+    const channel=supabase.channel('board').on('postgres_changes',{event:'UPDATE',schema:'public',table:'board_state'},payload=>{
+      const d=payload.new;
+      if(d.staff) setStaff(d.staff);
+      if(d.areas) setAreas(d.areas);
+      if(d.area_assignments) setAreaAssignments(d.area_assignments);
+      if(d.agencies) setAgencies(d.agencies);
+      if(d.move_logs) setMoveLogs(d.move_logs.map(l=>({...l,timestamp:new Date(l.timestamp)})));
+      if(d.active_timers){
+        const t={};
+        Object.entries(d.active_timers).forEach(([k,v])=>{t[k]={...v,startTime:new Date(v.startTime)}});
+        setActiveTimers(t);
+      }
+      if(d.completed_time) setCompletedTime(d.completed_time);
+      if(typeof d.tracking_started==='boolean') setTrackingStarted(d.tracking_started);
+    }).subscribe();
+    return()=>supabase.removeChannel(channel);
+  },[]);
+
+  // Save to Supabase (debounced)
+  const saveState=useCallback((s,aa,ag,ml,at,ct,ts,ar)=>{
+    if(saveTimeout.current) clearTimeout(saveTimeout.current);
+    saveTimeout.current=setTimeout(async()=>{
+      const serialTimers={};
+      Object.entries(at||activeTimers).forEach(([k,v])=>{serialTimers[k]={...v,startTime:v.startTime.toISOString()}});
+      const serialLogs=(ml||moveLogs).map(l=>({...l,timestamp:l.timestamp.toISOString()}));
+      await supabase.from('board_state').update({
+        staff:s||staff, area_assignments:aa||areaAssignments, agencies:ag||agencies,
+        move_logs:serialLogs, active_timers:serialTimers,
+        completed_time:ct||completedTime, tracking_started:ts!==undefined?ts:trackingStarted,
+        areas:ar||areas, updated_at:new Date().toISOString()
+      }).eq('id','main');
+    },300);
+  },[staff,areaAssignments,agencies,moveLogs,activeTimers,completedTime,trackingStarted,areas]);
+
+  // Area helpers
+  const getAreaType=id=>{const a=areas.find(x=>x.id===id);return a?.type||"work"};
+  const isWorkArea=id=>getAreaType(id)==="work";
+  const getAreaName=id=>{if(!id||id==="pool")return"未配置";const a=areas.find(x=>x.id===id);return a?a.name:id};
+  const getStaffName=id=>{const s=staff.find(x=>x.id===id);return s?s.name:id};
+  const getStaffColor=id=>{const s=staff.find(x=>x.id===id);return s?s.color:"#999"};
+
+  // Agency detection
+  const detectAgency=cn=>{if(!cn)return null;const l=cn.toLowerCase();for(const a of agencies){if(l.includes(a.name.toLowerCase()))return a}return null};
+  const applyPrefix=(names,ag)=>ag?names.map(n=>`[${ag.prefix}] ${n}`):names;
+
+  // Time tracking
+  const getStaffTimeInArea=(sid,aid)=>{
+    let t=(completedTime[sid]&&completedTime[sid][aid])||0;
+    if(activeTimers[sid]&&activeTimers[sid].areaId===aid) t+=now-activeTimers[sid].startTime;
+    return t;
+  };
+  const getAreaTotalManHours=aid=>{let t=0;staff.forEach(s=>{t+=getStaffTimeInArea(s.id,aid)});return t};
+
+  const startTracking=()=>{
+    const ts=new Date(),timers={},logs=[];
+    Object.entries(areaAssignments).forEach(([aid,sids])=>{
+      sids.forEach(sid=>{
+        if(isWorkArea(aid)) timers[sid]={areaId:aid,startTime:ts};
+        logs.push({staffId:sid,fromArea:null,toArea:aid,timestamp:ts});
+      });
+    });
+    setTrackingStarted(true);setMoveLogs(logs);setCompletedTime({});setActiveTimers(timers);
+    saveState(undefined,undefined,undefined,logs,timers,{},true,undefined);
+  };
+
+  const stopTracking=()=>{
+    const ts=new Date(),nc={...completedTime};
+    Object.entries(activeTimers).forEach(([sid,{areaId,startTime}])=>{
+      if(!nc[sid])nc[sid]={};nc[sid][areaId]=(nc[sid][areaId]||0)+(ts-startTime);
+    });
+    setCompletedTime(nc);setActiveTimers({});setTrackingStarted(false);
+    saveState(undefined,undefined,undefined,undefined,{},nc,false,undefined);
+  };
+
+  const recordMove=(sid,from,to)=>{
+    if(!trackingStarted)return;
+    const ts=new Date(),newLogs=[...moveLogs,{staffId:sid,fromArea:from,toArea:to,timestamp:ts}];
+    setMoveLogs(newLogs);
+    let nc={...completedTime};
+    if(activeTimers[sid]){
+      const{areaId,startTime}=activeTimers[sid];
+      if(!nc[sid])nc[sid]={};nc[sid][areaId]=(nc[sid][areaId]||0)+(ts-startTime);
+      setCompletedTime(nc);
+    }
+    let nt={...activeTimers};
+    if(to&&to!=="pool"&&isWorkArea(to)){nt[sid]={areaId:to,startTime:ts}}
+    else{delete nt[sid]}
+    setActiveTimers(nt);
+    saveState(undefined,undefined,undefined,newLogs,nt,nc,undefined,undefined);
+  };
+
+  // Drag & Drop
+  const handleDragStart=(sid,src)=>{setDraggedStaff(sid);setDragSource(src)};
+  const handleDrop=useCallback((tid,tt)=>{
+    if(!draggedStaff)return;
+    const na={...areaAssignments};
+    if(dragSource&&dragSource!=="pool"){na[dragSource]=(na[dragSource]||[]).filter(id=>id!==draggedStaff)}
+    if(tid!=="pool"){const tl=na[tid]||[];if(!tl.includes(draggedStaff))na[tid]=[...tl,draggedStaff]}
+    setAreaAssignments(na);
+    if(tt==="area")recordMove(draggedStaff,dragSource==="pool"?null:dragSource,tid);
+    saveState(undefined,na,undefined,undefined,undefined,undefined,undefined,undefined);
+    setDraggedStaff(null);setDragSource(null);
+  },[draggedStaff,dragSource,areaAssignments,activeTimers,completedTime,trackingStarted,moveLogs]);
+
+  const handleDropToPool=()=>{
+    if(!draggedStaff)return;
+    const na={...areaAssignments};
+    Object.keys(na).forEach(k=>{na[k]=na[k].filter(id=>id!==draggedStaff)});
+    setAreaAssignments(na);
+    recordMove(draggedStaff,dragSource==="pool"?null:dragSource,"pool");
+    saveState(undefined,na,undefined,undefined,undefined,undefined,undefined,undefined);
+    setDraggedStaff(null);setDragSource(null);
+  };
+
+  const getAssignedIds=()=>{const s=new Set();Object.values(areaAssignments).forEach(l=>l.forEach(id=>s.add(id)));return s};
+  const unassigned=staff.filter(s=>!getAssignedIds().has(s.id));
+
+  // Name registration
+  const registerNames=names=>{
+    if(!names.length)return;
+    const exist=new Set(staff.map(s=>s.name));const ns=[];let ci=staff.length;
+    names.forEach(n=>{if(!exist.has(n)){ns.push({id:`s${Date.now()}_${Math.random().toString(36).slice(2,6)}`,name:n,color:STAFF_COLORS[ci%STAFF_COLORS.length]});ci++;exist.add(n)}});
+    if(ns.length){const updated=[...staff,...ns];setStaff(updated);
+    setUploadStatus("success");setUploadMessage(`${ns.length}名を追加`);
+    saveState(updated,undefined,undefined,undefined,undefined,undefined,undefined,undefined);
+    setTimeout(()=>{setUploadStatus(null);setUploadMessage("")},5000)}
+  };
+
+  // Excel parsing
+  const extractNamesFromSheet=(wb,sn)=>{
+    const ws=wb.Sheets[sn];if(!ws)return[];const names=[];
+    for(let r=25;r<=39;r++){const c=ws[`E${r}`];if(c&&c.v&&typeof c.v==="string"&&c.v.trim().length>0){const n=c.v.trim();if(n!=="氏名"&&n!=="#N/A"&&!names.includes(n))names.push(n)}}
+    return names;
+  };
+  const extractCompanyFromSheet=(wb,sn)=>{const ws=wb.Sheets[sn];if(!ws)return null;const c=ws["E7"];return c&&c.v?String(c.v).trim():null};
+
+  const handleSelectSheet=sn=>{
+    if(!excelWorkbook)return;
+    const names=extractNamesFromSheet(excelWorkbook,sn);
+    const cn=extractCompanyFromSheet(excelWorkbook,sn);
+    const ag=detectAgency(cn);
+    setExcelSheets(null);setExcelWorkbook(null);
+    if(names.length>0){const pf=applyPrefix(names,ag);registerNames(pf);
+    if(ag){setUploadStatus("success");setUploadMessage(`[${ag.prefix}] ${ag.name} から ${names.length}名を追加`);setTimeout(()=>{setUploadStatus(null);setUploadMessage("")},5000)}}
+  };
+
+  const handleFileUpload=async e=>{
+    const file=e.target.files?.[0];if(!file)return;
+    setUploadStatus("loading");setUploadMessage("読み取り中...");
+    try{
+      if(file.name.endsWith(".xlsx")||file.name.endsWith(".xls")){
+        const ab=await file.arrayBuffer();const wb=XLSX.read(ab,{type:"array",cellDates:true});
+        const skip=new Set(["原紙","list"]);const ds=wb.SheetNames.filter(n=>!skip.has(n));
+        if(!ds.length){setUploadStatus("error");setUploadMessage("日付シートが見つかりません");setTimeout(()=>{setUploadStatus(null);setUploadMessage("")},5000)}
+        else if(ds.length===1){
+          const names=extractNamesFromSheet(wb,ds[0]);const cn=extractCompanyFromSheet(wb,ds[0]);const ag=detectAgency(cn);
+          setUploadStatus(null);setUploadMessage("");
+          if(names.length>0){registerNames(applyPrefix(names,ag));if(ag){setUploadStatus("success");setUploadMessage(`[${ag.prefix}] ${ag.name} から ${names.length}名を追加`);setTimeout(()=>{setUploadStatus(null);setUploadMessage("")},5000)}}
+          else{setUploadStatus("error");setUploadMessage("スタッフ名を検出できませんでした");setTimeout(()=>{setUploadStatus(null);setUploadMessage("")},5000)}
+        }else{
+          const sheets=ds.map(name=>{
+            const ws=wb.Sheets[name];const dc=ws?.["D2"];let dateStr=name;
+            if(dc&&dc.v!=null){try{let d;if(dc.v instanceof Date)d=dc.v;else if(typeof dc.v==="number")d=new Date((dc.v-25569)*86400000);else d=new Date(dc.v);
+            if(d&&!isNaN(d.getTime())){const days=["日","月","火","水","木","金","土"];dateStr=`${d.getMonth()+1}/${d.getDate()}（${days[d.getDay()]}）`}}catch(e){}}
+            return{name,dateStr,count:extractNamesFromSheet(wb,name).length};
+          }).filter(s=>s.count>0);
+          if(!sheets.length){setUploadStatus("error");setUploadMessage("スタッフが入力されたシートがありません");setTimeout(()=>{setUploadStatus(null);setUploadMessage("")},5000)}
+          else{setExcelWorkbook(wb);setExcelSheets(sheets);setUploadStatus(null);setUploadMessage("")}
+        }
+      }else{setUploadStatus("error");setUploadMessage("対応形式: Excel (.xlsx)");setTimeout(()=>{setUploadStatus(null);setUploadMessage("")},5000)}
+    }catch(err){console.error(err);setUploadStatus("error");setUploadMessage("読み取りに失敗しました");setTimeout(()=>{setUploadStatus(null);setUploadMessage("")},5000)}
+    if(fileInputRef.current)fileInputRef.current.value="";
+  };
+
+  const handleManualSubmit=()=>{const names=manualNames.split(/[,、\n\r\t]+/).map(n=>n.trim()).filter(n=>n.length>0);setShowManualInput(false);setManualNames("");registerNames(names)};
+
+  // Edit helpers
+  const startEdit=(id,name)=>{setEditingItem(id);setEditValue(name);setTimeout(()=>editRef.current?.focus(),50)};
+  const saveEdit=(id,type)=>{if(!editValue.trim())return;
+    if(type==="staff"){const u=staff.map(s=>s.id===id?{...s,name:editValue.trim()}:s);setStaff(u);saveState(u)}
+    if(type==="area"){const u=areas.map(a=>a.id===id?{...a,name:editValue.trim()}:a);setAreas(u);saveState(undefined,undefined,undefined,undefined,undefined,undefined,undefined,u)}
+    setEditingItem(null)};
+  const addStaff=()=>{const id=`s${Date.now()}`;const u=[...staff,{id,name:"新メンバー",color:STAFF_COLORS[staff.length%STAFF_COLORS.length]}];setStaff(u);saveState(u)};
+  const removeStaff=id=>{const u=staff.filter(s=>s.id!==id);setStaff(u);const na={...areaAssignments};Object.keys(na).forEach(k=>{na[k]=na[k].filter(sid=>sid!==id)});setAreaAssignments(na);saveState(u,na)};
+  const addArea=()=>{const icons=["📍","🏗️","🏠","🏭"];const u=[...areas,{id:`a${Date.now()}`,name:"新エリア",icon:icons[areas.length%icons.length],type:"work"}];setAreas(u);saveState(undefined,undefined,undefined,undefined,undefined,undefined,undefined,u)};
+  const removeArea=id=>{const u=areas.filter(a=>a.id!==id);setAreas(u);const na={...areaAssignments};delete na[id];setAreaAssignments(na);saveState(undefined,na,undefined,undefined,undefined,undefined,undefined,u)};
+  const clearAllStaff=()=>{setStaff([]);setAreaAssignments({});setActiveTimers({});setCompletedTime({});setMoveLogs([]);saveState([],{},undefined,[],{},{},false,undefined)};
+  const addAgency=()=>{if(!newAgencyName.trim()||!newAgencyPrefix.trim())return;const u=[...agencies,{id:`ag${Date.now()}`,name:newAgencyName.trim(),prefix:newAgencyPrefix.trim().toUpperCase()}];setAgencies(u);setNewAgencyName("");setNewAgencyPrefix("");saveState(undefined,undefined,u)};
+  const removeAgency=id=>{const u=agencies.filter(a=>a.id!==id);setAgencies(u);saveState(undefined,undefined,u)};
+
+  // Components
+  const StaffChip=({s,source,small})=>{
+    const timerMs=activeTimers[s.id]&&activeTimers[s.id].areaId===source?now-activeTimers[s.id].startTime:0;
+    return <div draggable onDragStart={e=>{e.dataTransfer.effectAllowed="move";handleDragStart(s.id,source)}}
+      style={{display:"inline-flex",alignItems:"center",gap:6,padding:small?"4px 10px":"6px 14px",borderRadius:20,background:s.color+"18",border:`2px solid ${s.color}`,cursor:"grab",fontSize:small?13:15,fontWeight:600,color:s.color,userSelect:"none",transition:"all 0.15s",whiteSpace:"nowrap"}}
+      onMouseEnter={e=>{e.currentTarget.style.transform="scale(1.05)";e.currentTarget.style.boxShadow=`0 2px 12px ${s.color}40`}}
+      onMouseLeave={e=>{e.currentTarget.style.transform="scale(1)";e.currentTarget.style.boxShadow="none"}}>
+      <span style={{width:small?18:22,height:small?18:22,borderRadius:"50%",background:s.color,color:"#fff",display:"flex",alignItems:"center",justifyContent:"center",fontSize:small?10:12,fontWeight:700}}>{s.name[0]}</span>
+      {editMode&&editingItem===s.id?<input ref={editRef} value={editValue} onChange={e=>setEditValue(e.target.value)} onBlur={()=>saveEdit(s.id,"staff")} onKeyDown={e=>e.key==="Enter"&&saveEdit(s.id,"staff")} style={{width:80,border:"none",background:"transparent",color:s.color,fontWeight:600,fontSize:small?13:15,outline:"none"}} onClick={e=>e.stopPropagation()}/>
+      :<span onClick={()=>editMode&&startEdit(s.id,s.name)}>{s.name}</span>}
+      {trackingStarted&&timerMs>0&&small&&<span style={{fontSize:10,opacity:0.75,fontWeight:500}}>{fmtDur(timerMs)}</span>}
+      {editMode&&<span onClick={e=>{e.stopPropagation();removeStaff(s.id)}} style={{cursor:"pointer",opacity:0.6,fontSize:12,marginLeft:2}}>✕</span>}
+    </div>
+  };
+
+  const DropZone=({id,name,icon,areaType,assignments})=>{
+    const[over,setOver]=useState(false);
+    const assigned=(assignments[id]||[]).map(sid=>staff.find(s=>s.id===sid)).filter(Boolean);
+    const isWork=areaType==="work";const isSpecial=areaType==="absent"||areaType==="leave";
+    const manHoursMs=isWork?getAreaTotalManHours(id):0;
+    const bg=isSpecial?(over?"#fff5f5":"#fafafa"):(over?"#f0f7ff":"#fff");
+    const bc=isSpecial?(over?"#E8594F80":"#e8e0e0"):(over?"#4A90D9":"#e2e6ea");
+    return <div onDragOver={e=>{e.preventDefault();setOver(true)}} onDragLeave={()=>setOver(false)} onDrop={e=>{e.preventDefault();setOver(false);handleDrop(id,"area")}}
+      style={{background:bg,borderRadius:16,border:over?`2px dashed ${bc}`:`1px solid ${bc}`,padding:20,transition:"all 0.2s",minHeight:isSpecial?70:100,boxShadow:over?"0 0 20px rgba(74,144,217,0.12)":"0 1px 4px rgba(0,0,0,0.04)"}}>
+      <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:14}}>
+        <span style={{fontSize:22}}>{icon}</span>
+        {editMode&&editingItem===id?<input ref={editRef} value={editValue} onChange={e=>setEditValue(e.target.value)} onBlur={()=>saveEdit(id,"area")} onKeyDown={e=>e.key==="Enter"&&saveEdit(id,"area")} style={{fontSize:16,fontWeight:700,border:"1px solid #ccc",borderRadius:6,padding:"2px 8px",outline:"none",color:"#1a2b3c",width:120}}/>
+        :<span style={{fontSize:16,fontWeight:700,color:"#1a2b3c",cursor:editMode?"pointer":"default"}} onClick={()=>editMode&&startEdit(id,name)}>{name}</span>}
+        {editMode&&<span onClick={()=>removeArea(id)} style={{cursor:"pointer",color:"#E8594F",fontSize:13,marginLeft:"auto",opacity:0.7}}>削除</span>}
+        <div style={{marginLeft:editMode?0:"auto",display:"flex",gap:6,alignItems:"center"}}>
+          {trackingStarted&&isWork&&<span style={{background:"#1a2b3c10",color:"#1a2b3c",borderRadius:10,padding:"2px 10px",fontSize:11,fontWeight:700}}>{msToH(manHoursMs).toFixed(2)} 人時</span>}
+          <span style={{background:assigned.length>0?"#4A90D920":"#f5f5f5",color:assigned.length>0?"#4A90D9":"#aaa",borderRadius:10,padding:"2px 10px",fontSize:12,fontWeight:700}}>{assigned.length}人</span>
+        </div>
+      </div>
+      <div style={{display:"flex",flexWrap:"wrap",gap:8,minHeight:32}}>
+        {!assigned.length&&<span style={{color:"#bbb",fontSize:13,fontStyle:"italic"}}>ここにドラッグ＆ドロップ</span>}
+        {assigned.map(s=><StaffChip key={s.id} s={s} source={id} small/>)}
+      </div>
+    </div>
+  };
+
+  // Report
+  const SummaryReport=()=>{
+    const workAreas=areas.filter(a=>a.type==="work");
+    const getStatus=sid=>{for(const a of areas){if((areaAssignments[a.id]||[]).includes(sid))return{areaId:a.id,type:a.type,name:a.name}}return{type:"unassigned",name:"未配置"}};
+    const getLeaveTime=sid=>{const la=areas.find(a=>a.type==="leave");if(!la)return null;const log=[...moveLogs].reverse().find(l=>l.staffId===sid&&l.toArea===la.id);return log?log.timestamp:null};
+    const rows=staff.map(s=>{const at={};let tot=0;workAreas.forEach(a=>{const t=getStaffTimeInArea(s.id,a.id);at[a.id]=t;tot+=t});const st=getStatus(s.id);return{...s,areaTimes:at,total:tot,status:st,leaveTime:st.type==="leave"?getLeaveTime(s.id):null}});
+    const amh=workAreas.map(a=>({...a,ms:getAreaTotalManHours(a.id),hc:(areaAssignments[a.id]||[]).length}));
+    const totalMs=amh.reduce((s,a)=>s+a.ms,0);
+    const absCnt=areas.filter(a=>a.type==="absent"||a.type==="leave").reduce((s,a)=>s+(areaAssignments[a.id]||[]).length,0);
+
+    return <div style={{maxWidth:900,margin:"0 auto"}}>
+      <div style={{background:"#fff",borderRadius:16,padding:20,border:"1px solid #e2e6ea",marginBottom:16,boxShadow:"0 1px 4px rgba(0,0,0,0.04)"}}>
+        <h3 style={{margin:"0 0 16px",fontSize:16,fontWeight:800,color:"#1a2b3c"}}>⏱️ 工程別 投入人時</h3>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(150px,1fr))",gap:12}}>
+          {amh.map(a=>{const pct=totalMs>0?(a.ms/totalMs)*100:0;return<div key={a.id} style={{background:"#f8f9fb",borderRadius:12,padding:16,textAlign:"center"}}>
+            <div style={{fontSize:20,marginBottom:4}}>{a.icon}</div>
+            <div style={{fontSize:14,fontWeight:700,color:"#1a2b3c",marginBottom:8}}>{a.name}</div>
+            <div style={{fontSize:26,fontWeight:900,color:"#4A90D9"}}>{msToH(a.ms).toFixed(2)}</div>
+            <div style={{fontSize:11,color:"#8899aa",marginBottom:8}}>人時</div>
+            <div style={{height:6,background:"#e2e6ea",borderRadius:3,overflow:"hidden"}}><div style={{height:"100%",width:`${pct}%`,background:"#4A90D9",borderRadius:3,transition:"width 0.5s"}}/></div>
+            <div style={{fontSize:10,color:"#aab",marginTop:4}}>現在 {a.hc}人</div>
+          </div>})}
+        </div>
+        <div style={{marginTop:16,padding:"10px 16px",background:"#1a2b3c08",borderRadius:10,display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:8}}>
+          <span style={{fontSize:13,fontWeight:700,color:"#667788"}}>合計投入人時</span>
+          <div style={{display:"flex",gap:16,alignItems:"center"}}>
+            {absCnt>0&&<span style={{fontSize:12,color:"#E8594F",fontWeight:600}}>欠勤・退勤 {absCnt}名（除外）</span>}
+            <span style={{fontSize:22,fontWeight:900,color:"#1a2b3c"}}>{msToH(totalMs).toFixed(2)} 人時</span>
+          </div>
+        </div>
+      </div>
+      <div style={{background:"#fff",borderRadius:16,padding:20,border:"1px solid #e2e6ea",marginBottom:16,boxShadow:"0 1px 4px rgba(0,0,0,0.04)",overflowX:"auto"}}>
+        <h3 style={{margin:"0 0 16px",fontSize:16,fontWeight:800,color:"#1a2b3c"}}>👤 メンバー別</h3>
+        {!staff.length?<p style={{color:"#bbb",fontSize:13}}>メンバーなし</p>:
+        <table style={{width:"100%",borderCollapse:"collapse",fontSize:13}}>
+          <thead><tr style={{borderBottom:"2px solid #e2e6ea"}}>
+            <th style={{textAlign:"left",padding:"8px 12px",color:"#667788",fontWeight:700}}>名前</th>
+            {workAreas.map(a=><th key={a.id} style={{textAlign:"center",padding:"8px",color:"#667788",fontWeight:700}}>{a.icon} {a.name}</th>)}
+            <th style={{textAlign:"center",padding:"8px 12px",color:"#1a2b3c",fontWeight:800}}>合計</th>
+            <th style={{textAlign:"center",padding:"8px",color:"#667788",fontWeight:700}}>状態</th>
+          </tr></thead>
+          <tbody>{rows.map(r=>{const isAbs=r.status.type==="absent",isLv=r.status.type==="leave";
+            return<tr key={r.id} style={{borderBottom:"1px solid #f0f1f3",...(isAbs?{opacity:0.5,background:"#fafafa"}:{})}}>
+              <td style={{padding:"10px 12px"}}><div style={{display:"flex",alignItems:"center",gap:8}}>
+                <span style={{width:24,height:24,borderRadius:"50%",background:r.color,color:"#fff",display:"inline-flex",alignItems:"center",justifyContent:"center",fontSize:11,fontWeight:700}}>{r.name[0]}</span>
+                <span style={{fontWeight:700,color:"#1a2b3c"}}>{r.name}</span></div></td>
+              {workAreas.map(a=>{const t=r.areaTimes[a.id];const act=activeTimers[r.id]&&activeTimers[r.id].areaId===a.id;
+                return<td key={a.id} style={{textAlign:"center",padding:"10px 8px",color:t>0?"#1a2b3c":"#ccc",fontWeight:t>0?600:400,background:act?r.color+"08":"transparent"}}>
+                  {isAbs?"—":t>0?fmtDur(t):"—"}{act&&<span style={{display:"block",fontSize:9,color:r.color}}>稼働中</span>}</td>})}
+              <td style={{textAlign:"center",padding:"10px 12px",fontWeight:800,color:isAbs?"#ccc":"#1a2b3c"}}>{isAbs?"—":r.total>0?fmtDur(r.total):"—"}</td>
+              <td style={{textAlign:"center",padding:"10px 8px"}}>
+                {isAbs&&<span style={{background:"#E8594F18",color:"#E8594F",borderRadius:8,padding:"2px 8px",fontSize:11,fontWeight:700}}>🚫 欠勤</span>}
+                {isLv&&<span style={{background:"#9B6DD718",color:"#9B6DD7",borderRadius:8,padding:"2px 8px",fontSize:11,fontWeight:700}}>🏠 退勤 {r.leaveTime?fmt(r.leaveTime):""}</span>}
+                {!isAbs&&!isLv&&r.status.type==="work"&&<span style={{background:"#50B86C18",color:"#50B86C",borderRadius:8,padding:"2px 8px",fontSize:11,fontWeight:700}}>稼働中</span>}
+                {r.status.type==="unassigned"&&<span style={{color:"#ccc",fontSize:11}}>未配置</span>}
+              </td>
+            </tr>})}</tbody>
+        </table>}
+      </div>
+      <div style={{background:"#fff",borderRadius:16,padding:20,border:"1px solid #e2e6ea",boxShadow:"0 1px 4px rgba(0,0,0,0.04)"}}>
+        <h3 style={{margin:"0 0 16px",fontSize:16,fontWeight:800,color:"#1a2b3c"}}>📝 移動履歴</h3>
+        {!moveLogs.length?<p style={{color:"#bbb",fontSize:13}}>記録なし</p>:
+        <div style={{maxHeight:300,overflowY:"auto"}}>
+          {[...moveLogs].reverse().map((l,i)=><div key={i} style={{display:"flex",alignItems:"center",gap:10,padding:"8px 0",borderBottom:"1px solid #f5f5f5",fontSize:13}}>
+            <span style={{fontSize:11,color:"#8899aa",fontFamily:"monospace",minWidth:50}}>{fmt(l.timestamp)}</span>
+            <span style={{width:20,height:20,borderRadius:"50%",background:getStaffColor(l.staffId),color:"#fff",display:"inline-flex",alignItems:"center",justifyContent:"center",fontSize:10,fontWeight:700,flexShrink:0}}>{getStaffName(l.staffId)[0]}</span>
+            <span style={{fontWeight:700,color:getStaffColor(l.staffId)}}>{getStaffName(l.staffId)}</span>
+            <span style={{color:"#aab"}}>{getAreaName(l.fromArea)} → {getAreaName(l.toArea)}</span>
+          </div>)}
+        </div>}
+      </div>
+    </div>
+  };
+
+  // Render
+  return <div style={{minHeight:"100vh",background:"linear-gradient(135deg,#f8f9fb,#eef1f5)",fontFamily:"'Hiragino Sans','Yu Gothic',sans-serif",padding:"24px 16px"}}>
+    <input ref={fileInputRef} type="file" accept=".xlsx,.xls" style={{display:"none"}} onChange={handleFileUpload}/>
+    <div style={{maxWidth:900,margin:"0 auto 24px",display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:12}}>
+      <div>
+        <h1 style={{fontSize:26,fontWeight:900,color:"#1a2b3c",margin:0}}>📋 作業配置表</h1>
+        <p style={{margin:"4px 0 0",fontSize:13,color:"#8899aa"}}>{fmtFull(now)} 現在{trackingStarted&&<span style={{marginLeft:8,background:"#E8594F18",color:"#E8594F",padding:"2px 8px",borderRadius:8,fontSize:11,fontWeight:700,animation:"pulse 2s infinite"}}>● 記録中</span>}</p>
+      </div>
+      <div style={{display:"flex",gap:8}}>
+        {!trackingStarted?<button onClick={startTracking} style={{padding:"8px 18px",borderRadius:10,border:"2px solid #50B86C",background:"#50B86C18",color:"#50B86C",fontWeight:700,fontSize:13,cursor:"pointer"}}>▶ 計測開始</button>
+        :<button onClick={stopTracking} style={{padding:"8px 18px",borderRadius:10,border:"2px solid #E8594F",background:"#E8594F18",color:"#E8594F",fontWeight:700,fontSize:13,cursor:"pointer"}}>■ 計測停止</button>}
+        <button onClick={()=>setEditMode(!editMode)} style={{padding:"8px 18px",borderRadius:10,border:editMode?"2px solid #E8594F":"1px solid #d0d5da",background:editMode?"#E8594F10":"#fff",color:editMode?"#E8594F":"#556677",fontWeight:700,fontSize:13,cursor:"pointer"}}>{editMode?"✓ 編集完了":"⚙ 編集"}</button>
+      </div>
+    </div>
+    <div style={{maxWidth:900,margin:"0 auto 20px",display:"flex",gap:4}}>
+      {[{key:"area",label:"エリア配置",icon:"📍"},{key:"report",label:"日次レポート",icon:"📊"}].map(t=>
+        <button key={t.key} onClick={()=>setActiveTab(t.key)} style={{flex:1,padding:"12px 0",borderRadius:12,border:"none",background:activeTab===t.key?"#1a2b3c":"#fff",color:activeTab===t.key?"#fff":"#667788",fontWeight:700,fontSize:14,cursor:"pointer",transition:"all 0.2s",boxShadow:activeTab===t.key?"0 4px 12px rgba(26,43,60,0.2)":"0 1px 3px rgba(0,0,0,0.06)"}}>{t.icon} {t.label}</button>)}
+    </div>
+    {activeTab==="report"?<SummaryReport/>:<>
+      <div style={{maxWidth:900,margin:"0 auto 20px"}} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();handleDropToPool()}}>
+        <div style={{background:"#fff",borderRadius:16,padding:"16px 20px",boxShadow:"0 1px 4px rgba(0,0,0,0.04)",border:"1px solid #e2e6ea"}}>
+          <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:12,flexWrap:"wrap"}}>
+            <span style={{fontSize:14,fontWeight:700,color:"#667788"}}>👥 未配置メンバー</span>
+            <span style={{background:unassigned.length>0?"#E8A84F20":staff.length>0?"#50B86C20":"#f5f5f5",color:unassigned.length>0?"#E8A84F":staff.length>0?"#50B86C":"#aaa",borderRadius:10,padding:"2px 10px",fontSize:12,fontWeight:700}}>{unassigned.length}人</span>
+            <div style={{marginLeft:"auto",display:"flex",gap:6,flexWrap:"wrap"}}>
+              <button onClick={()=>fileInputRef.current?.click()} style={{padding:"5px 14px",borderRadius:8,border:"2px solid #4A90D9",background:"#4A90D918",color:"#4A90D9",fontWeight:700,fontSize:12,cursor:"pointer",display:"flex",alignItems:"center",gap:4}}>📄 ファイル読込</button>
+              <button onClick={()=>setShowManualInput(true)} style={{padding:"5px 14px",borderRadius:8,border:"1px solid #E8A84F",background:"#E8A84F18",color:"#E8A84F",fontWeight:700,fontSize:12,cursor:"pointer"}}>✏️ 名前入力</button>
+              {staff.length>0&&<button onClick={clearAllStaff} style={{padding:"5px 12px",borderRadius:8,border:"1px solid #ddd",background:"#fff",color:"#999",fontWeight:600,fontSize:11,cursor:"pointer"}}>全員クリア</button>}
+              <button onClick={()=>setShowAgencyManager(!showAgencyManager)} style={{padding:"5px 12px",borderRadius:8,border:"1px solid #50B86C80",background:"#50B86C10",color:"#50B86C",fontWeight:700,fontSize:11,cursor:"pointer"}}>🏢 派遣会社</button>
+              {editMode&&<button onClick={addStaff} style={{padding:"5px 14px",borderRadius:8,border:"1px dashed #4A90D9",background:"transparent",color:"#4A90D9",fontWeight:700,fontSize:12,cursor:"pointer"}}>＋ 手動追加</button>}
+            </div>
+          </div>
+          {uploadStatus&&<div style={{marginBottom:10,padding:"8px 14px",borderRadius:10,fontSize:13,fontWeight:600,background:uploadStatus==="loading"?"#4A90D910":uploadStatus==="success"?"#50B86C10":"#E8594F10",color:uploadStatus==="loading"?"#4A90D9":uploadStatus==="success"?"#50B86C":"#E8594F",display:"flex",alignItems:"center",gap:8}}>
+            {uploadStatus==="loading"&&<span style={{animation:"pulse 1s infinite"}}>⏳</span>}{uploadStatus==="success"&&"✓"}{uploadStatus==="error"&&"⚠"}{uploadMessage}</div>}
+          {excelSheets&&<div style={{marginBottom:10,padding:14,borderRadius:12,background:"#f0f7ff",border:"1px solid #4A90D940"}}>
+            <div style={{fontSize:13,fontWeight:700,color:"#4A90D9",marginBottom:10}}>📅 日付シートを選択</div>
+            <div style={{display:"flex",flexWrap:"wrap",gap:8}}>
+              {excelSheets.map(s=><button key={s.name} onClick={()=>handleSelectSheet(s.name)} style={{padding:"8px 16px",borderRadius:10,border:"1px solid #4A90D9",background:"#fff",color:"#4A90D9",fontWeight:700,fontSize:13,cursor:"pointer",display:"flex",flexDirection:"column",alignItems:"center",gap:2}}
+                onMouseEnter={e=>{e.currentTarget.style.background="#4A90D9";e.currentTarget.style.color="#fff"}} onMouseLeave={e=>{e.currentTarget.style.background="#fff";e.currentTarget.style.color="#4A90D9"}}>
+                <span>{s.dateStr}</span><span style={{fontSize:10,opacity:0.7}}>{s.count}名</span></button>)}
+            </div>
+            <button onClick={()=>{setExcelSheets(null);setExcelWorkbook(null)}} style={{marginTop:8,padding:"4px 12px",borderRadius:6,border:"none",background:"transparent",color:"#999",fontSize:11,cursor:"pointer"}}>キャンセル</button>
+          </div>}
+          {showManualInput&&<div style={{marginBottom:10,padding:14,borderRadius:12,background:"#fef9f0",border:"1px solid #E8A84F40"}}>
+            <div style={{fontSize:13,fontWeight:700,color:"#E8A84F",marginBottom:8}}>✏️ 名前を入力（改行 or カンマ区切り）</div>
+            <textarea value={manualNames} onChange={e=>setManualNames(e.target.value)} placeholder={"佐藤 千世子\n和久 幹雄"} style={{width:"100%",minHeight:80,padding:10,borderRadius:8,border:"1px solid #ddd",fontSize:14,fontFamily:"inherit",resize:"vertical",outline:"none",boxSizing:"border-box"}}/>
+            <div style={{display:"flex",gap:8,marginTop:8}}>
+              <button onClick={handleManualSubmit} disabled={!manualNames.trim()} style={{padding:"6px 16px",borderRadius:8,border:"none",background:manualNames.trim()?"#E8A84F":"#ddd",color:"#fff",fontWeight:700,fontSize:13,cursor:manualNames.trim()?"pointer":"default"}}>登録</button>
+              <button onClick={()=>{setShowManualInput(false);setManualNames("")}} style={{padding:"6px 12px",borderRadius:8,border:"none",background:"transparent",color:"#999",fontSize:12,cursor:"pointer"}}>キャンセル</button>
+            </div>
+          </div>}
+          {showAgencyManager&&<div style={{marginBottom:10,padding:14,borderRadius:12,background:"#f8f9fb",border:"1px solid #e2e6ea"}}>
+            <div style={{fontSize:13,fontWeight:700,color:"#1a2b3c",marginBottom:10}}>🏢 派遣会社マスター</div>
+            <div style={{display:"flex",flexDirection:"column",gap:6,marginBottom:12}}>
+              {agencies.map(ag=><div key={ag.id} style={{display:"flex",alignItems:"center",gap:8,fontSize:13}}>
+                <span style={{background:"#50B86C20",color:"#50B86C",borderRadius:4,padding:"1px 8px",fontSize:12,fontWeight:800,minWidth:24,textAlign:"center"}}>{ag.prefix}</span>
+                <span style={{fontWeight:600}}>{ag.name}</span>
+                <span onClick={()=>removeAgency(ag.id)} style={{marginLeft:"auto",cursor:"pointer",color:"#E8594F",fontSize:11,opacity:0.7}}>削除</span>
+              </div>)}
+            </div>
+            <div style={{display:"flex",gap:6,alignItems:"center"}}>
+              <input value={newAgencyPrefix} onChange={e=>setNewAgencyPrefix(e.target.value.slice(0,3))} placeholder="記号" style={{width:50,padding:"5px 8px",borderRadius:6,border:"1px solid #ddd",fontSize:13,outline:"none",textAlign:"center",textTransform:"uppercase",fontWeight:700}}/>
+              <input value={newAgencyName} onChange={e=>setNewAgencyName(e.target.value)} placeholder="派遣会社名" style={{flex:1,padding:"5px 10px",borderRadius:6,border:"1px solid #ddd",fontSize:13,outline:"none"}} onKeyDown={e=>e.key==="Enter"&&addAgency()}/>
+              <button onClick={addAgency} disabled={!newAgencyName.trim()||!newAgencyPrefix.trim()} style={{padding:"5px 14px",borderRadius:6,border:"none",background:newAgencyName.trim()&&newAgencyPrefix.trim()?"#50B86C":"#ddd",color:"#fff",fontWeight:700,fontSize:12,cursor:newAgencyName.trim()&&newAgencyPrefix.trim()?"pointer":"default"}}>追加</button>
+            </div>
+            <button onClick={()=>setShowAgencyManager(false)} style={{marginTop:8,padding:"4px 12px",borderRadius:6,border:"none",background:"transparent",color:"#999",fontSize:11,cursor:"pointer"}}>閉じる</button>
+          </div>}
+          <div style={{display:"flex",flexWrap:"wrap",gap:8,minHeight:36}}>
+            {!staff.length&&<div style={{color:"#bbb",fontSize:13,fontStyle:"italic"}}>📄 ファイル読込でメンバーを自動登録（派遣会社も自動判定）</div>}
+            {!unassigned.length&&staff.length>0&&<span style={{color:"#bbb",fontSize:13,fontStyle:"italic"}}>全員配置済み ✓</span>}
+            {unassigned.map(s=><StaffChip key={s.id} s={s} source="pool"/>)}
+          </div>
+        </div>
+      </div>
+      <div style={{maxWidth:900,margin:"0 auto",display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(280px,1fr))",gap:14}}>
+        {areas.filter(a=>a.type==="work").map(a=><DropZone key={a.id} id={a.id} name={a.name} icon={a.icon} areaType={a.type} assignments={areaAssignments}/>)}
+        {editMode&&<div onClick={addArea} style={{borderRadius:16,border:"2px dashed #ccd0d5",display:"flex",alignItems:"center",justifyContent:"center",minHeight:100,cursor:"pointer",color:"#99aabb",fontWeight:700,fontSize:14}}
+          onMouseEnter={e=>{e.currentTarget.style.borderColor="#4A90D9";e.currentTarget.style.color="#4A90D9"}} onMouseLeave={e=>{e.currentTarget.style.borderColor="#ccd0d5";e.currentTarget.style.color="#99aabb"}}>＋ エリアを追加</div>}
+      </div>
+      <div style={{maxWidth:900,margin:"14px auto 0",display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(280px,1fr))",gap:14}}>
+        {areas.filter(a=>a.type==="absent"||a.type==="leave").map(a=><DropZone key={a.id} id={a.id} name={a.name} icon={a.icon} areaType={a.type} assignments={areaAssignments}/>)}
+      </div>
+      <div style={{maxWidth:900,margin:"24px auto 0",background:"#fff",borderRadius:16,padding:"16px 20px",boxShadow:"0 1px 4px rgba(0,0,0,0.04)",border:"1px solid #e2e6ea"}}>
+        <span style={{fontSize:14,fontWeight:700,color:"#667788",marginBottom:8,display:"block"}}>📊 配置サマリー</span>
+        <div style={{display:"flex",gap:20,flexWrap:"wrap"}}>
+          <div><span style={{fontSize:28,fontWeight:900,color:"#1a2b3c"}}>{staff.length}</span><span style={{fontSize:12,color:"#8899aa",marginLeft:4}}>名 総員</span></div>
+          <div><span style={{fontSize:28,fontWeight:900,color:"#50B86C"}}>{staff.length-unassigned.length}</span><span style={{fontSize:12,color:"#8899aa",marginLeft:4}}>名 配置済</span></div>
+          <div><span style={{fontSize:28,fontWeight:900,color:unassigned.length>0?"#E8A84F":"#50B86C"}}>{unassigned.length}</span><span style={{fontSize:12,color:"#8899aa",marginLeft:4}}>名 未配置</span></div>
+          {trackingStarted&&<div style={{marginLeft:"auto"}}><span style={{fontSize:28,fontWeight:900,color:"#4A90D9"}}>{moveLogs.length}</span><span style={{fontSize:12,color:"#8899aa",marginLeft:4}}>回 移動</span></div>}
+        </div>
+      </div>
+    </>}
+    <style>{`@keyframes pulse{0%,100%{opacity:1}50%{opacity:0.5}}`}</style>
+  </div>
+}
+
+ReactDOM.render(<App/>,document.getElementById('root'));
+</script>
+</body>
+</html>
